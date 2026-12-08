@@ -46,12 +46,20 @@ type APIClient interface {
 }
 
 type Config struct {
-	APIBaseURL          string
-	APIKey              string
-	ClusterID           string
-	Component           string
-	Version             string
-	TLSCert             string
+	APIBaseURL string
+	// APIKey is the long-lived API key sent in the X-API-Key header.
+	//
+	// It is optional: when Credential is set, that credential is used instead
+	// and APIKey is ignored. It stays required for callers that configure only
+	// an API key (the historical mode).
+	APIKey    string
+	ClusterID string
+	Component string
+	Version   string
+	TLSCert   string
+	// Credential authenticates the requests. When nil, the client falls back
+	// to APIKey (static mode).
+	Credential          Credential
 	MaxRetries          int // Number of retries on failure (-1 = no retries)
 	MaxRetryBackoffWait time.Duration
 }
@@ -61,6 +69,8 @@ var _ APIClient = (*APIClientImpl)(nil)
 type APIClientImpl struct {
 	httpClient *http.Client
 	cfg        Config
+	// credential is the resolved credential; never nil after NewAPIClient.
+	credential Credential
 }
 
 func NewAPIClient(cfg Config) (*APIClientImpl, error) {
@@ -74,6 +84,11 @@ func NewAPIClient(cfg Config) (*APIClientImpl, error) {
 		cfg.MaxRetryBackoffWait = 5 * time.Second
 	}
 
+	credential := cfg.Credential
+	if credential == nil {
+		credential = StaticCredential{APIKey: cfg.APIKey}
+	}
+
 	httpClient, err := createHTTPClient(cfg.TLSCert)
 	if err != nil {
 		return nil, err
@@ -81,6 +96,7 @@ func NewAPIClient(cfg Config) (*APIClientImpl, error) {
 	return &APIClientImpl{
 		cfg:        cfg,
 		httpClient: httpClient,
+		credential: credential,
 	}, nil
 }
 
@@ -88,8 +104,10 @@ func validateConfig(cfg Config) error {
 	if cfg.APIBaseURL == "" {
 		return errors.New("field APIBaseURL is required")
 	}
-	if cfg.APIKey == "" {
-		return errors.New("field APIKey is required")
+	// A credential is required, but it can be supplied either as an API key
+	// or as an explicit credential (e.g. OAuth).
+	if cfg.APIKey == "" && cfg.Credential == nil {
+		return errors.New("field APIKey or Credential is required")
 	}
 	if cfg.ClusterID == "" {
 		return errors.New("field ClusterID is required")
@@ -139,11 +157,37 @@ func (a *APIClientImpl) IngestLogs(ctx context.Context, entries []Entry) error {
 		}
 		lastErr = err
 
+		// A 401 means the credential was rejected. In OAuth mode the cached
+		// token may simply be stale (the credential was rotated while the
+		// token was still inside its lifetime), so drop it and retry with a
+		// fresh one.
+		//
+		// This path retries on the attempt budget alone, not on the 5xx rule
+		// below: a 401 is exactly the case where a fresh token can help.
+		// A static credential is never retried this way — Invalidate reports
+		// false, because the same key would be rejected again.
+		if a.invalidateOnUnauthorized(err) && a.credential.Invalidate() {
+			if attempt >= maxRetries {
+				return err
+			}
+			continue
+		}
+
 		if !a.shouldRetry(err, attempt, maxRetries) {
 			return err
 		}
 	}
 	return fmt.Errorf("ingest logs failed after %d retries: %w", maxRetries, lastErr)
+}
+
+// invalidateOnUnauthorized reports whether the error is a 401 that should
+// invalidate the cached credential.
+func (a *APIClientImpl) invalidateOnUnauthorized(err error) bool {
+	var httpErr *httpError
+	if !errors.As(err, &httpErr) {
+		return false
+	}
+	return httpErr.statusCode == http.StatusUnauthorized
 }
 
 func (a *APIClientImpl) shouldRetry(err error, attempt, maxRetries int) bool {
@@ -183,9 +227,14 @@ func (a *APIClientImpl) doIngestRequest(ctx context.Context, jsonBytes []byte) e
 		return err
 	}
 
-	req.Header.Set(headerAPIKey, a.cfg.APIKey)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Content-Encoding", "gzip")
+
+	// Attach the credential. In OAuth mode this resolves the current access
+	// token, fetching or refreshing it as needed.
+	if err := a.credential.Apply(ctx, req.Header); err != nil {
+		return fmt.Errorf("applying credential: %w", err)
+	}
 
 	resp, err := a.httpClient.Do(req)
 	if err != nil {

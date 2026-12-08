@@ -84,7 +84,7 @@ q276VYI/vYmMLRI/iE7Qjn9uGEeR1LWpVngE9jSzSdzByvzw3DwO4sL5B+rv7O1T
 			{
 				name:   "missing APIKey",
 				config: Config{APIBaseURL: "http://test", ClusterID: "cluster", Component: "comp", Version: "v1"},
-				errMsg: "APIKey is required",
+				errMsg: "APIKey or Credential is required",
 			},
 			{
 				name:   "missing ClusterID",
